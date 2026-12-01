@@ -14,6 +14,7 @@ export interface IPost {
 export interface IDownloadedPosts {
   id: string;
   firstPicUrl: string;
+  postsCount: number; // количество постов в скачанной галерее
 }
 
 export interface IStatusData {
