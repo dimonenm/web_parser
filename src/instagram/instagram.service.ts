@@ -23,7 +23,7 @@ import {
 
 @Injectable()
 export class InstagramService {
-  private deleyCount = 2000;
+  private deleyCount = 500;
 
   // поля класса
   // Состояние обработки галереи — отдаётся клиенту через getPostsStatus
