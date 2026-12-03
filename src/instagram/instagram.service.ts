@@ -2,10 +2,10 @@ import {
   BadRequestException,
   Injectable,
   InternalServerErrorException,
-} from '@nestjs/common'
-import puppeteer, { Browser, Page } from 'puppeteer'
-import * as path from 'path'
-import * as fs from 'fs'
+} from '@nestjs/common';
+import puppeteer, { Browser, Page } from 'puppeteer';
+import * as path from 'path';
+import * as fs from 'fs';
 import {
   createNetworkTracker,
   deley,
@@ -18,47 +18,47 @@ import {
   setAuthCookies,
   waitForImagesLoaded,
   waitForNetworkIdleSafe,
-} from './instagram.utils'
+} from './instagram.utils';
 import {
   IDownloadedPosts,
   IGalleryItem,
   IPost,
   IStatusData,
-} from './instagram.interfaces'
-import { INetworkTracker } from './instagram.utils'
+} from './instagram.interfaces';
+import { INetworkTracker } from './instagram.utils';
 
 // Селектор якоря поста в сетке профиля
 const GRID_ANCHORS =
-  'div.xg7h5cd a[href*="/p/"], div.xg7h5cd a[href*="/reel/"]'
+  'div.xg7h5cd a[href*="/p/"], div.xg7h5cd a[href*="/reel/"]';
 
 @Injectable()
 export class InstagramService {
-  private feedLoadTimeout = 180000
-  private imageLoadTimeout = 60000
-  private modalLoadTimeout = 30000
-  private scrollWaitTimeout = 180000   // жёсткий потолок ожидания роста ленты — 3 мин
-  private stuckSpinnerTimeout = 60000  // спиннер при молчащей сети — максимум 60 с
-  private networkQuietMs = 5000
-  private maxStableRounds = 5
-  private maxGalleryRuntime = 3 * 60 * 60 * 1000
+  private feedLoadTimeout = 180000;
+  private imageLoadTimeout = 60000;
+  private modalLoadTimeout = 30000;
+  private scrollWaitTimeout = 180000;
+  private stuckSpinnerTimeout = 60000;
+  private networkQuietMs = 5000;
+  private maxStableRounds = 5;
+  private maxGalleryRuntime = 3 * 60 * 60 * 1000;
 
   // Состояние обработки галереи
-  private status: IStatusData = this.createIdleStatus()
-  mainDir = path.join(process.cwd(), 'uploads')
+  private status: IStatusData = this.createIdleStatus();
+  mainDir = path.join(process.cwd(), 'uploads');
 
   getPostsStatus(): IStatusData {
-    const { startedAt, finishedAt } = this.status
+    const { startedAt, finishedAt } = this.status;
     const status: IStatusData = {
       ...this.status,
       elapsedMs: startedAt ? (finishedAt ?? Date.now()) - startedAt : 0,
-    }
+    };
     console.log('Posts Status was send', {
       id: status.id,
       current: status.current,
       total: status.total,
       running: status.running,
-    })
-    return status
+    });
+    return status;
   }
 
   private createIdleStatus(): IStatusData {
@@ -74,18 +74,18 @@ export class InstagramService {
       finishedAt: null,
       elapsedMs: 0,
       error: null,
-    }
+    };
   }
 
   private patchStatus(patch: Partial<IStatusData>): void {
-    this.status = { ...this.status, ...patch }
+    this.status = { ...this.status, ...patch };
   }
 
   private async settleFeed(page: Page): Promise<void> {
-    await waitForNetworkIdleSafe(page, { timeout: this.feedLoadTimeout })
+    await waitForNetworkIdleSafe(page, { timeout: this.feedLoadTimeout });
     await waitForImagesLoaded(page, 'div.xg7h5cd', {
       timeout: this.imageLoadTimeout,
-    })
+    });
   }
 
   private async gotoProfile(page: Page, url: string): Promise<void> {
@@ -93,501 +93,488 @@ export class InstagramService {
       await page.goto(url, {
         waitUntil: 'domcontentloaded',
         timeout: this.feedLoadTimeout,
-      })
+      });
     } catch (e) {
-      console.log('Ошибка загрузки страницы:', (e as Error).message)
+      console.log('Ошибка загрузки страницы:', (e as Error).message);
     }
     try {
-      await page.waitForSelector(GRID_ANCHORS, { timeout: this.feedLoadTimeout })
+      await page.waitForSelector(GRID_ANCHORS, {
+        timeout: this.feedLoadTimeout,
+      });
     } catch {
-      console.warn('Сетка постов не появилась, пробуем продолжить.')
+      console.warn('Сетка постов не появилась, пробуем продолжить.');
     }
-    await this.settleFeed(page)
+    await this.settleFeed(page);
   }
 
   /**
-   * Прокручивает ленту и ждёт реального появления новых якорей.
-   * Верхний предел — scrollWaitTimeout (3 мин), проверяется ПОСЛЕ каждого await,
-   * чтобы долгие ожидания не пробивали лимит.
-   * Залипший спиннер при нулевой сети гасится через stuckSpinnerTimeout.
+   * Прокручивает страницу на один экран и ждёт загрузки нового контента.
+   * Возвращает true, если количество якорей изменилось.
    */
-  private async waitForFeedGrowth(
+  private async scrollOneViewport(
     page: Page,
     net: INetworkTracker,
-    anchorsBefore: number,
-  ): Promise<{ grew: boolean; anchors: number; timedOut: boolean }> {
-    const hardDeadline = Date.now() + this.scrollWaitTimeout
-    let spinnerSince: number | null = null
+  ): Promise<boolean> {
+    const anchorsBefore = getGridAnchorCount(page);
+    const innerHeight = await page.evaluate(() => window.innerHeight);
 
-    const rest = () => hardDeadline - Date.now()
-    const anchorsNow = () => getGridAnchorCount(page)
+    await page.mouse.wheel({ deltaY: innerHeight * 0.75 });
+    await deley(600);
 
-    while (rest() > 0) {
-      await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+    await waitForNetworkIdleSafe(page, {
+      timeout: Math.min(15000, Math.max(2000, this.scrollWaitTimeout - 10000)),
+      idleTime: 1500,
+    });
+    await waitForImagesLoaded(page, 'div.xg7h5cd', {
+      timeout: Math.min(this.imageLoadTimeout, 15000),
+    });
 
-      await waitForNetworkIdleSafe(page, {
-        timeout: Math.min(15000, Math.max(2000, rest())),
-        idleTime: 1500,
-      })
+    const anchorsAfter = await getGridAnchorCount(page);
+    return anchorsAfter > (await anchorsBefore);
+  }
 
-      // Проверка лимита сразу после долгого await
-      let anchors = await anchorsNow()
-      if (anchors > anchorsBefore) {
-        return { grew: true, anchors, timedOut: false }
+  /**
+   * Фаза 1 — медленная прокрутка вниз с индексацией якорей.
+   * Возвращает Map<shortCode, IGalleryItem>.
+   */
+  private async indexGrid(
+    page: Page,
+    net: INetworkTracker,
+    postCount: number,
+  ): Promise<Map<string, IGalleryItem>> {
+    const items = new Map<string, IGalleryItem>();
+    let stableRounds = 0;
+    const maxScrolls = Math.ceil(postCount / 12) + 120;
+    let lastAnchorCount = 0;
+
+    console.log('--- Фаза 1: индексация сетки ---');
+
+    for (let s = 0; s < maxScrolls; s++) {
+      this.patchStatus({ round: s + 1 });
+
+      if (!page.url().includes('/')) {
+        await this.gotoProfile(page, `https://www.instagram.com/`);
       }
-      if (rest() <= 0) break
 
-      await waitForImagesLoaded(page, 'div.xg7h5cd', {
-        timeout: Math.min(this.imageLoadTimeout, Math.max(2000, rest())),
-      })
-
-      anchors = await anchorsNow()
-      if (anchors > anchorsBefore) {
-        return { grew: true, anchors, timedOut: false }
-      }
-      if (rest() <= 0) break
-
-      const loading = await isFeedLoading(page).catch(() => false)
-      const networkQuiet =
-        net.active() === 0 && net.quietFor() >= this.networkQuietMs
-
-      // Ни роста, ни сети, ни спиннера — это настоящий конец ленты
-      if (!loading && networkQuiet) {
-        return { grew: false, anchors, timedOut: false }
-      }
-
-      // Спиннер есть, а сеть молчит → возможно, залипший DOM-узел
-      if (loading && networkQuiet) {
-        spinnerSince = spinnerSince ?? Date.now()
-        if (Date.now() - spinnerSince >= this.stuckSpinnerTimeout) {
-          console.log(
-            `Спиннер висит ${Math.round((Date.now() - spinnerSince) / 1000)} с при нулевой сети — считаем загрузку завершённой`,
-          )
-          return { grew: false, anchors, timedOut: true }
-        }
+      // Прокрутка на один экран
+      const grew = await this.scrollOneViewport(page, net);
+      if (grew) {
+        stableRounds = 0;
       } else {
-        spinnerSince = null
+        stableRounds++;
       }
+
+      // Собираем видимые якоря
+      const gridItems = await page.evaluate(() => {
+        const seen = new Set<string>();
+        const result: IGalleryItem[] = [];
+
+        const elems = document.querySelectorAll<HTMLAnchorElement>(
+          'div.xg7h5cd a[href*="/p/"], div.xg7h5cd a[href*="/reel/"]',
+        );
+
+        for (const a of elems) {
+          const href = a.getAttribute('href');
+          if (!href) continue;
+          const match = href.match(/\/(p|reel|reels|tv)\/([^/?#]+)/);
+          if (!match) continue;
+          const shortCode = match[2];
+          if (seen.has(shortCode)) continue;
+          seen.add(shortCode);
+
+          const previewImgs = Array.from(
+            a.querySelectorAll<HTMLImageElement>('div._aagu img'),
+          );
+          const picUrls = previewImgs
+            .map((img) => img.currentSrc || img.src)
+            .filter((src) => Boolean(src));
+
+          result.push({
+            type: match[1] === 'p' ? 'p' : 'reel',
+            shortCode,
+            index: result.length,
+            picUrls,
+          });
+        }
+        return result;
+      });
+
+      for (const item of gridItems) {
+        if (!items.has(item.shortCode)) {
+          items.set(item.shortCode, item);
+        }
+      }
+
+      const currentCount = items.size;
+      this.patchStatus({
+        current: currentCount,
+        scanned: currentCount,
+        lastShortCode:
+          currentCount > 0 ? [...items.values()].pop()!.shortCode : null,
+      });
 
       console.log(
-        `Лента ещё грузится (запросов: ${net.active()}, пауза: ${Math.round(net.quietFor() / 1000)} с, спиннер: ${loading}), осталось ждать ${Math.round(rest() / 1000)} с`,
-      )
-      await new Promise((resolve) => setTimeout(resolve, 2000))
+        `Индексация раунд ${s + 1}: ${currentCount} уникальных якорей (было ${lastAnchorCount})`,
+      );
+
+      // Выход по факту — все посты собраны
+      if (postCount > 0 && currentCount >= postCount) {
+        console.log(
+          `Достигнут postCount: ${currentCount}/${postCount} — индексация завершена`,
+        );
+        break;
+      }
+
+      // Конец ленты: несколько раундов без роста
+      if (stableRounds >= this.maxStableRounds) {
+        console.log(
+          `Лента исчерпана после ${s + 1} раундов (${currentCount} якорей)`,
+        );
+        break;
+      }
+
+      lastAnchorCount = currentCount;
+    }
+
+    console.log(`Индексация завершена: ${items.size} якорей`);
+    return items;
+  }
+
+  /**
+   * Фаза 2 — открытие модалки и сбор картинок.
+   */
+  private async processPostFromModal(
+    page: Page,
+    shortCode: string,
+    item: IGalleryItem,
+  ): Promise<IPost | null> {
+    const postStart = Date.now();
+
+    if (item.type !== 'p') {
+      if (item.picUrls.length === 0) {
+        return null;
+      }
+      return {
+        type: item.type,
+        shortCode,
+        picUrls: item.picUrls,
+      };
+    }
+
+    // Скроллим якорь в центр, чтобы Instagram его отрендерил
+    await page.evaluate((code: string) => {
+      const a = document.querySelector<HTMLAnchorElement>(
+        `div.xg7h5cd a[href*="/p/${code}"]`,
+      );
+      if (a) {
+        a.scrollIntoView({ block: 'center', inline: 'center' });
+      }
+    }, shortCode);
+    await deley(400);
+
+    // Клик по якорю
+    const clicked = await page.evaluate((code: string) => {
+      const a = document.querySelector<HTMLAnchorElement>(
+        `div.xg7h5cd a[href*="/p/${code}"]`,
+      );
+      if (!a) return false;
+      a.click();
+      return true;
+    }, shortCode);
+
+    if (!clicked) {
+      console.warn(`Якорь не найден для ${shortCode}`);
+      return null;
+    }
+
+    try {
+      await page.waitForSelector('div[role="dialog"]', {
+        timeout: this.modalLoadTimeout,
+      });
+    } catch {
+      console.warn(`Модалка не открылась для ${shortCode}`);
+      return null;
+    }
+
+    await waitForImagesLoaded(page, 'div[role="dialog"]', {
+      timeout: this.imageLoadTimeout,
+    });
+
+    if (!page.url().includes(shortCode)) {
+      console.warn(`URL не содержит shortCode для ${shortCode}`);
+      return null;
+    }
+
+    const imgCount = await page.evaluate(
+      () => document.querySelectorAll('div._acnb').length,
+    );
+    console.log(`Пост ${shortCode}: слайдов = ${imgCount}`);
+
+    const picsurl: string[] = [];
+    const seenSrc = new Set<string>();
+
+    const collectSrc = async (): Promise<void> => {
+      const srcs = await page.evaluate(() => {
+        const carouselImgs = document.querySelectorAll<HTMLImageElement>(
+          'ul img.x5yr21d.xu96u03.x10l6tqk.x13vifvy.x87ps6o.xh8yej3',
+        );
+        if (carouselImgs.length > 0) {
+          return Array.from(carouselImgs).map((el) => el.currentSrc || el.src);
+        }
+        const singleImgs = document.querySelectorAll<HTMLImageElement>(
+          'div[role="dialog"] img.xu96u03',
+        );
+        return Array.from(singleImgs).map((el) => el.currentSrc || el.src);
+      });
+      for (const src of srcs) {
+        if (src && !seenSrc.has(src)) {
+          seenSrc.add(src);
+          picsurl.push(src);
+        }
+      }
+    };
+
+    await collectSrc();
+
+    for (let slide = 1; slide < imgCount; slide++) {
+      const before = picsurl.length;
+      await page.evaluate(() => {
+        document
+          .querySelector<HTMLButtonElement>('button._afxw._al46._al47')
+          ?.click();
+      });
+      await waitForImagesLoaded(page, 'div[role="dialog"]', {
+        timeout: this.imageLoadTimeout,
+      });
+      await collectSrc();
+
+      if (picsurl.length === before) {
+        await waitForNetworkIdleSafe(page, {
+          timeout: this.imageLoadTimeout,
+        });
+        await collectSrc();
+      }
     }
 
     console.log(
-      `Превышен предел ожидания ленты (${this.scrollWaitTimeout / 60000} мин), раунд закрыт`,
-    )
-    return { grew: false, anchors: await anchorsNow(), timedOut: true }
+      `  picsurl: ${picsurl.length}, время: ${formatDuration(Date.now() - postStart)}`,
+    );
+
+    return {
+      type: item.type,
+      shortCode,
+      picUrls: picsurl,
+    };
   }
 
   async getAllPostsFromGallary(id: string): Promise<string> {
-    const url = `https://www.instagram.com/${id}/`
-    const galleryStart = Date.now()
+    const url = `https://www.instagram.com/${id}/`;
+    const galleryStart = Date.now();
 
     this.status = {
       ...this.createIdleStatus(),
       id,
       running: true,
       startedAt: galleryStart,
-    }
+    };
 
-    let browser: Browser | null = null
-    let page: Page | null = null
-    let net: INetworkTracker | null = null
+    let browser: Browser | null = null;
+    let page: Page | null = null;
+    let net: INetworkTracker | null = null;
 
     try {
-      browser = await puppeteer.launch({ headless: true })
-      await setAuthCookies(browser)
-      page = await browser.newPage()
+      browser = await puppeteer.launch({ headless: true });
+      await setAuthCookies(browser);
+      page = await browser.newPage();
 
       // Не качаем видео/шрифты — picUrls берутся из DOM
-      await page.setRequestInterception(true)
+      await page.setRequestInterception(true);
       page.on('request', (req) => {
-        const type = req.resourceType()
+        const type = req.resourceType();
         if (type === 'media' || type === 'font') {
-          req.abort().catch(() => { })
+          req.abort().catch(() => {});
         } else {
-          req.continue().catch(() => { })
+          req.continue().catch(() => {});
         }
-      })
+      });
 
-      await page.setDefaultNavigationTimeout(this.feedLoadTimeout)
-      await page.setViewport({ width: 1280, height: 800 })
+      await page.setDefaultNavigationTimeout(this.feedLoadTimeout);
+      await page.setViewport({ width: 1280, height: 800 });
 
-      net = createNetworkTracker(page)
-      await this.gotoProfile(page, url)
+      net = createNetworkTracker(page);
+      await this.gotoProfile(page, url);
 
       try {
         await page.waitForSelector('div:nth-child(1) > span > span > span', {
           timeout: 10000,
-        })
+        });
       } catch {
-        console.warn('Селектор количества постов не найден.')
+        console.warn('Селектор количества постов не найден.');
       }
 
       const postCount: number = await page.evaluate((): number => {
-        const elem: HTMLSpanElement | null = document.querySelector(
+        const elem = document.querySelector<HTMLSpanElement>(
           'div:nth-child(1) > span > span > span',
-        )
+        );
         if (elem) {
-          const digits = elem.innerText.replace(/\D/g, '')
-          return digits ? Number(digits) : 0
+          const digits = elem.innerText.replace(/\D/g, '');
+          return digits ? Number(digits) : 0;
         }
-        return 0
-      })
+        return 0;
+      });
 
-      console.log('postCount: ', postCount)
-      this.patchStatus({ total: postCount })
+      console.log('postCount: ', postCount);
+      this.patchStatus({ total: postCount });
 
-      const processedShortCodes = new Set<string>()
-      const posts: IPost[] = []
+      const processedShortCodes = new Set<string>();
+      const posts: IPost[] = [];
 
-      let stableRounds = 0
-      const maxScrolls = Math.ceil(postCount / 12) + 120
+      // ===== Фаза 1: индексация =====
+      const gridItems = await this.indexGrid(page, net, postCount);
 
-      for (let s = 0; s < maxScrolls; s++) {
-        console.log(`--- Раунд прокрутки ${s + 1} ---`)
-        this.patchStatus({ round: s + 1 })
+      // ===== Фаза 2: обработка постов =====
+      console.log('--- Фаза 2: обработка постов ---');
 
-        if (!page!.url().includes(`/${id}/`)) {
-          console.warn(
-            `Неожиданный URL: ${page!.url()}, возвращаемся на профиль`,
-          )
-          await this.gotoProfile(page!, url)
-        }
+      let processedThisRound = 0;
+      for (const [shortCode, item] of gridItems) {
+        if (processedShortCodes.has(shortCode)) continue;
 
-        // 1. Сбор видимых постов
-        const gelleryItems: IGalleryItem[] = await page!.evaluate(() => {
-          const items: IGalleryItem[] = []
-          const seen = new Set<string>()
+        const postStart = Date.now();
 
-          const elems: NodeListOf<HTMLAnchorElement> =
-            document.querySelectorAll('div.xg7h5cd a')
+        const post = await this.processPostFromModal(page, shortCode, item);
 
-          elems.forEach((a: HTMLAnchorElement, index: number) => {
-            const href = a.getAttribute('href')
-            if (!href) return
-            const match = href.match(/\/(p|reel|reels|tv)\/([^/?#]+)/)
-            if (!match) return
-            const shortCode: string = match[2]
-            if (seen.has(shortCode)) return
-            seen.add(shortCode)
-
-            const previewImgs = Array.from(
-              a.querySelectorAll<HTMLImageElement>('div._aagu img'),
-            )
-            const picUrls: string[] = previewImgs
-              .map((img) => img.currentSrc || img.src)
-              .filter((src) => Boolean(src))
-
-            items.push({
-              type: match[1] === 'p' ? 'p' : 'reel',
-              shortCode,
-              index,
-              picUrls,
-            })
-          })
-
-          return items
-        })
-
-        // 2. Обработка постов
-        let processedThisRound = 0
-
-        for (const item of gelleryItems) {
-          if (processedShortCodes.has(item.shortCode)) continue
-
-          const postStart = Date.now()
-
-          if (item.type !== 'p') {
-            if (item.picUrls.length === 0) continue
-            processedShortCodes.add(item.shortCode)
-            processedThisRound++
-            posts.push({
-              type: item.type,
-              shortCode: item.shortCode,
-              picUrls: item.picUrls,
-            })
-            this.patchStatus({
-              current: posts.length,
-              scanned: processedShortCodes.size,
-              lastShortCode: item.shortCode,
-            })
-            console.log(
-              `Рил ${item.shortCode}: ${item.picUrls.length} шт., время: ${formatDuration(Date.now() - postStart)}`,
-            )
-            continue
-          }
-
-          const openModal = async (): Promise<boolean> => {
-            const clicked: boolean = await page!.evaluate((code: string) => {
-              const a = document.querySelector<HTMLAnchorElement>(
-                `div.xg7h5cd a[href*="/p/${code}"]`,
-              )
-              if (!a) return false
-              a.click()
-              return true
-            }, item.shortCode)
-
-            if (!clicked) return false
-
-            try {
-              await page!.waitForSelector('div[role="dialog"]', {
-                timeout: this.modalLoadTimeout,
-              })
-            } catch {
-              return false
-            }
-
-            const imagesReady = await waitForImagesLoaded(
-              page!,
-              'div[role="dialog"]',
-              { timeout: this.imageLoadTimeout },
-            )
-            if (!imagesReady) {
-              console.warn(
-                `Изображения модалки ${item.shortCode} не догрузились`,
-              )
-            }
-
-            return page!.url().includes(item.shortCode)
-          }
-
-          let opened = await openModal()
-          if (!opened) {
-            try {
-              await page!.keyboard.press('Escape')
-              await page!.keyboard.press('Escape')
-              await this.gotoProfile(page!, url)
-            } catch { /* ignore */ }
-            opened = await openModal()
-          }
-
-          if (!opened) {
-            processedShortCodes.delete(item.shortCode)
-            processedThisRound--
-            await makeScreenshot(page!, item.shortCode)
-            console.warn(
-              `Модальное окно не открылось для ${item.shortCode}, время: ${formatDuration(Date.now() - postStart)}`,
-            )
-            continue
-          }
-
-          const imgCount: number = await page!.evaluate(
-            () => document.querySelectorAll('div._acnb').length,
-          )
-
-          console.log(`Пост ${item.shortCode}: слайдов = ${imgCount}`)
-
-          const picsurl: string[] = []
-          const seenSrc = new Set<string>()
-
-          const collectSrc = async (): Promise<void> => {
-            const srcs: string[] = await page!.evaluate(() => {
-              const carouselImgs = document.querySelectorAll<HTMLImageElement>(
-                'ul img.x5yr21d.xu96u03.x10l6tqk.x13vifvy.x87ps6o.xh8yej3',
-              )
-              if (carouselImgs.length > 0) {
-                return Array.from(carouselImgs).map(
-                  (el) => el.currentSrc || el.src,
-                )
-              }
-              const singleImgs = document.querySelectorAll<HTMLImageElement>(
-                'div[role="dialog"] img.xu96u03',
-              )
-              return Array.from(singleImgs).map(
-                (el) => el.currentSrc || el.src,
-              )
-            })
-            for (const src of srcs) {
-              if (src && !seenSrc.has(src)) {
-                seenSrc.add(src)
-                picsurl.push(src)
-              }
-            }
-          }
-
-          await collectSrc()
-
-          for (let slide = 1; slide < imgCount; slide++) {
-            const before = picsurl.length
-            await page!.evaluate(() => {
-              document.querySelector<HTMLButtonElement>(
-                'button._afxw._al46._al47',
-              )?.click()
-            })
-            await waitForImagesLoaded(page!, 'div[role="dialog"]', {
-              timeout: this.imageLoadTimeout,
-            })
-            await collectSrc()
-
-            if (picsurl.length === before) {
-              await waitForNetworkIdleSafe(page!, {
-                timeout: this.imageLoadTimeout,
-              })
-              await collectSrc()
-            }
-          }
-
-          console.log(
-            `  picsurl: ${picsurl.length}, время: ${formatDuration(Date.now() - postStart)}`,
-          )
-          posts.push({
-            type: item.type,
-            shortCode: item.shortCode,
-            picUrls: picsurl,
-          })
-          processedShortCodes.add(item.shortCode)
+        if (post) {
+          processedShortCodes.add(post.shortCode);
+          processedThisRound++;
+          posts.push(post);
           this.patchStatus({
             current: posts.length,
             scanned: processedShortCodes.size,
-            lastShortCode: item.shortCode,
-          })
+            lastShortCode: post.shortCode,
+          });
+          console.log(
+            `Обработан ${post.shortCode} (${post.type}), ${post.picUrls.length} картинок`,
+          );
+        } else {
+          // Помечаем как обработанный, чтобы не крутить снова
+          processedShortCodes.add(shortCode);
+        }
 
-          await page!.keyboard.press('Escape')
-          await page!
+        // Закрываем модалку
+        try {
+          await page.keyboard.press('Escape');
+          await page
             .waitForFunction(
               () => !document.querySelector('div[role="dialog"]'),
               { timeout: this.modalLoadTimeout, polling: 200 },
             )
-            .catch(() => { })
-        }
-
-        console.log(
-          `Обработано за раунд: ${processedThisRound}, всего постов: ${posts.length}`,
-        )
-
-// 3. Прокрутка с ожиданием реального роста ленты
-        const anchorsBefore = await getGridAnchorCount(page!)
-        const { grew, anchors, timedOut } = await this.waitForFeedGrowth(
-          page!,
-          net!,
-          anchorsBefore,
-        )
-
-        // 4. Конец ленты
-        if (grew) {
-          stableRounds = 0
-        } else {
-          console.log(
-            `Новых постов нет (${anchors} якорей${timedOut ? ', по таймауту' : ''}), попытка ${stableRounds + 1}/${this.maxStableRounds}`,
-          )
-          stableRounds++
-
-          // Таймаут ожидания = не доказанный конец ленты, но и не рост:
-          // сбрасываем счётчик, если сеть снова ожила
-          if (stableRounds >= this.maxStableRounds) {
-            if (net!.active() > 0 || net!.quietFor() < this.networkQuietMs) {
-              console.log('Сеть снова активна — даём ещё шанс')
-              stableRounds = 0
-            } else {
-              console.log('Лента больше не грузится, выходим из цикла')
-              break
-            }
-          }
-        }
-
-        if (Date.now() - galleryStart > this.maxGalleryRuntime) {
-          console.log(
-            `Исчерпан бюджет времени (${this.maxGalleryRuntime / 3600000} ч), выходим`,
-          )
-          break
+            .catch(() => {});
+        } catch {
+          // игнорируем
         }
       }
 
-      console.log('Итого постов с картинками:', posts.length)
+      console.log(
+        `Обработано за раунд: ${processedThisRound}, всего постов: ${posts.length}`,
+      );
+
+      // Проверка полноты
+      if (postCount > 0 && posts.length < postCount) {
+        console.warn(
+          `Собрано ${posts.length} из ${postCount} — лента прокручена не полностью`,
+        );
+      }
+
+      console.log('Итого постов с картинками:', posts.length);
       console.log(
         `Общее время обработки галереи: ${formatDuration(Date.now() - galleryStart)}`,
-      )
+      );
 
       if (posts.length) {
-        saveJsonFile(this.mainDir, `${id}_Gallery`, posts)
+        saveJsonFile(this.mainDir, `${id}_Gallery`, posts);
       }
 
-      return JSON.stringify(posts)
+      return JSON.stringify(posts);
     } catch (e) {
-      this.patchStatus({ error: (e as Error).message })
-      throw e
+      this.patchStatus({ error: (e as Error).message });
+      throw e;
     } finally {
-      net?.dispose()
-      await browser?.close().catch(() => { })
-      this.patchStatus({ running: false, finishedAt: Date.now() })
+      net?.dispose();
+      await browser?.close().catch(() => {});
+      this.patchStatus({ running: false, finishedAt: Date.now() });
     }
   }
 
   async getAllDownloadedPosts(): Promise<IDownloadedPosts[]> {
-    let fileNames: string[] = []
+    let fileNames: string[] = [];
     try {
-      fileNames = await fs.promises.readdir(this.mainDir)
+      fileNames = await fs.promises.readdir(this.mainDir);
     } catch (e) {
-      console.warn(
-        `Папка ${this.mainDir} недоступна: ${(e as Error).message}`,
-      )
-      return []
+      console.warn(`Папка ${this.mainDir} недоступна: ${(e as Error).message}`);
+      return [];
     }
 
     const galleryFiles = fileNames.filter((name) =>
       name.endsWith('_Gallery.json'),
-    )
-    const downloadedPosts: IDownloadedPosts[] = []
+    );
+    const downloadedPosts: IDownloadedPosts[] = [];
 
     for (const fileName of galleryFiles) {
-      const filePath = path.join(this.mainDir, fileName)
-      const id = fileName.replace(/_Gallery\.json$/, '')
+      const filePath = path.join(this.mainDir, fileName);
+      const id = fileName.replace(/_Gallery\.json$/, '');
 
       try {
-        const rawData = await fs.promises.readFile(filePath, 'utf-8')
-        const posts: IPost[] = JSON.parse(rawData)
-        const firstPicUrl = posts?.[0]?.picUrls?.[0]
-        if (!id || !firstPicUrl) continue
+        const rawData = await fs.promises.readFile(filePath, 'utf-8');
+        const posts: IPost[] = JSON.parse(rawData);
+        const firstPicUrl = posts?.[0]?.picUrls?.[0];
+        if (!id || !firstPicUrl) continue;
 
         downloadedPosts.push({
           id,
           firstPicUrl,
           postsCount: Array.isArray(posts) ? posts.length : 0,
-        })
+        });
       } catch (e) {
         console.warn(
           `Не удалось прочитать ${filePath}: ${(e as Error).message}`,
-        )
+        );
       }
     }
 
-    return downloadedPosts
+    return downloadedPosts;
   }
 
   async getDownloadedPosts(id: string): Promise<IPost[]> {
-    const safeId = path.basename(id)
-    if (!safeId) return []
+    const safeId = path.basename(id ?? '');
+    if (!safeId) return [];
 
-    const filePath = path.join(this.mainDir, `${safeId}_Gallery.json`)
+    const filePath = path.join(this.mainDir, `${safeId}_Gallery.json`);
 
     try {
-      const rawData = await fs.promises.readFile(filePath, 'utf-8')
-      const posts: unknown = JSON.parse(rawData)
-      return Array.isArray(posts) ? (posts as IPost[]) : []
+      const rawData = await fs.promises.readFile(filePath, 'utf-8');
+      const posts: unknown = JSON.parse(rawData);
+      return Array.isArray(posts) ? (posts as IPost[]) : [];
     } catch (e) {
-      console.warn(`Не удалось прочитать ${filePath}: ${(e as Error).message}`)
-      return []
+      console.warn(`Не удалось прочитать ${filePath}: ${(e as Error).message}`);
+      return [];
     }
   }
 
   async deleteDownloadedPosts(
     id: string,
   ): Promise<{ id: string; deleted: boolean }> {
-    const safeId = path.basename(id ?? '')
-    if (!safeId) throw new BadRequestException('id не передан')
+    const safeId = path.basename(id ?? '');
+    if (!safeId) throw new BadRequestException('id не передан');
 
-    const filePath = path.join(this.mainDir, `${safeId}_Gallery.json`)
+    const filePath = path.join(this.mainDir, `${safeId}_Gallery.json`);
 
     try {
-      await fs.promises.rm(filePath, { force: true })
+      await fs.promises.rm(filePath, { force: true });
     } catch (e) {
-      console.warn(`Не удалось удалить ${filePath}: ${(e as Error).message}`)
-      throw new InternalServerErrorException('Не удалось удалить файл галереи')
+      console.warn(`Не удалось удалить ${filePath}: ${(e as Error).message}`);
+      throw new InternalServerErrorException('Не удалось удалить файл галереи');
     }
 
-    return { id: safeId, deleted: true }
+    return { id: safeId, deleted: true };
   }
 }
