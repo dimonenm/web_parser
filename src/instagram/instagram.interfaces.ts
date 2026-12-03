@@ -30,3 +30,8 @@ export interface IStatusData {
   elapsedMs: number; // сколько длится/продолжалась обработка
   error: string | null;
 }
+
+export interface IWaitOptions {
+  timeout?: number; // максимальное ожидание, мс
+  polling?: number; // частота проверки условия, мс
+}

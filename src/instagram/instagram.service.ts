@@ -7,12 +7,14 @@ import puppeteer, { Browser, Page } from 'puppeteer'
 import * as path from 'path'
 import * as fs from 'fs'
 import {
-  deley,
   formatDuration,
+  getGridAnchorCount,
   makeHTMLFile,
   makeScreenshot,
   saveJsonFile,
   setAuthCookies,
+  waitForImagesLoaded,
+  waitForNetworkIdleSafe,
 } from './instagram.utils'
 import {
   IDownloadedPosts,
@@ -21,16 +23,27 @@ import {
   IStatusData,
 } from './instagram.interfaces'
 
+// Селектор якоря поста в сетке профиля
+const GRID_ANCHORS =
+  'div.xg7h5cd a[href*="/p/"], div.xg7h5cd a[href*="/reel/"]'
+
 @Injectable()
 export class InstagramService {
-  private deleyCount = 500;
+  // --- Ожидания вместо фиксированных задержек ---
+  // Сколько ждём прихода новой пачки постов ленты (GraphQL + рендер)
+  private feedLoadTimeout = 45000
+  // Сколько ждём догрузки изображений (превью сетки / слайды модалки)
+  private imageLoadTimeout = 20000
+  // Сколько ждём само модальное окно
+  private modalLoadTimeout = 15000
+  // Сколько раундов подряд лента не растёт = настоящий конец ленты
+  private maxStableRounds = 3
 
-  // поля класса
   // Состояние обработки галереи — отдаётся клиенту через getPostsStatus
-  private status: IStatusData = this.createIdleStatus();
+  private status: IStatusData = this.createIdleStatus()
 
   // Определяем корневую папку для скачивания
-  mainDir = path.join(process.cwd(), 'uploads');
+  mainDir = path.join(process.cwd(), 'uploads')
 
   /**
    * Актуальное состояние обработки постов для клиентской части.
@@ -73,8 +86,41 @@ export class InstagramService {
     this.status = { ...this.status, ...patch }
   }
 
+  /**
+   * Полная «успокока» страницы: сеть замолчала + превью сетки дорисованы.
+   * Используется после goto и после скролла вместо await deley(...).
+   */
+  private async settleFeed(page: Page): Promise<void> {
+    await waitForNetworkIdleSafe(page, { timeout: this.feedLoadTimeout })
+    await waitForImagesLoaded(page, 'div.xg7h5cd', {
+      timeout: this.imageLoadTimeout,
+    })
+  }
+
+  /** Переход на профиль с ожиданием реальной загрузки сетки постов. */
+  private async gotoProfile(page: Page, url: string): Promise<void> {
+    try {
+      await page.goto(url, {
+        waitUntil: 'domcontentloaded',
+        timeout: this.feedLoadTimeout,
+      })
+    } catch (e) {
+      console.log('Ошибка загрузки страницы:', (e as Error).message)
+    }
+
+    try {
+      await page.waitForSelector(GRID_ANCHORS, {
+        timeout: this.feedLoadTimeout,
+      })
+    } catch {
+      console.warn('Сетка постов не появилась, пробуем продолжить.')
+    }
+
+    await this.settleFeed(page)
+  }
+
   async getAllPostsFromGallary(id: string): Promise<string> {
-    // Опредение адреса для запроса
+    // Определение адреса для запроса
     const url = `https://www.instagram.com/${id}/`
 
     // Общий таймер обработки галереи
@@ -99,22 +145,18 @@ export class InstagramService {
 
       // Настройка страницы
       const page = await browser.newPage()
+      await page.setDefaultNavigationTimeout(this.feedLoadTimeout)
       await page.setViewport({ width: 1920, height: 1080 })
 
-      // Переход на страницу профиля
-      try {
-        await page.goto(url, { waitUntil: 'domcontentloaded' })
-        await deley(this.deleyCount)
-      } catch (e) {
-        console.log('Ошибка загрузки страницы:', (e as Error).message)
-      }
+      // Переход на страницу профиля + ожидание фактической загрузки
+      await this.gotoProfile(page, url)
 
       // Ожидание загрузки селектора для выбора элемента количества постов
       try {
         await page.waitForSelector('div:nth-child(1) > span > span > span', {
           timeout: 10000,
         })
-      } catch (e) {
+      } catch {
         console.warn('Селектор поста не найден.')
       }
 
@@ -141,7 +183,7 @@ export class InstagramService {
 
       // --- Основной цикл: сбор → обработка → прокрутка → повтор ---
       let stableRounds = 0
-      const maxScrolls = Math.ceil(postCount / 12) + 20
+      const maxScrolls = Math.ceil(postCount / 12) + 40
 
       for (let s = 0; s < maxScrolls; s++) {
         console.log(`--- Раунд прокрутки ${s + 1} ---`)
@@ -149,9 +191,10 @@ export class InstagramService {
 
         // Защита: если браузер навигировался на страницу поста — возвращаемся
         if (!page.url().includes(`/${id}/`)) {
-          console.warn(`Неожиданный URL: ${page.url()}, возвращаемся на профиль`)
-          await page.goto(url, { waitUntil: 'domcontentloaded' })
-          await deley(this.deleyCount)
+          console.warn(
+            `Неожиданный URL: ${page.url()}, возвращаемся на профиль`,
+          )
+          await this.gotoProfile(page, url)
         }
 
         // 1. Сбор видимых постов
@@ -238,12 +281,24 @@ export class InstagramService {
 
             if (!clicked) return false
 
-            await deley(this.deleyCount)
-
             try {
-              await page.waitForSelector('div[role="dialog"]', { timeout: 8000 })
+              await page.waitForSelector('div[role="dialog"]', {
+                timeout: this.modalLoadTimeout,
+              })
             } catch {
               return false
+            }
+
+            // Ждём реального появления картинок внутри модалки
+            const imagesReady = await waitForImagesLoaded(
+              page,
+              'div[role="dialog"]',
+              { timeout: this.imageLoadTimeout },
+            )
+            if (!imagesReady) {
+              console.warn(
+                `Изображения модалки ${item.shortCode} не догрузились за ${this.imageLoadTimeout} мс`,
+              )
             }
 
             // URL должен смениться на /p/<shortCode>/ — иначе открылся чужой пост
@@ -256,10 +311,8 @@ export class InstagramService {
             try {
               await page.keyboard.press('Escape')
               await page.keyboard.press('Escape')
-              await deley(this.deleyCount)
-              await page.goto(url, { waitUntil: 'domcontentloaded' })
-              await deley(this.deleyCount)
-            } catch { }
+              await this.gotoProfile(page, url)
+            } catch {}
 
             // Одна повторная попытка
             opened = await openModal()
@@ -318,14 +371,28 @@ export class InstagramService {
 
           // Листание по стрелке вперёд
           for (let slide = 1; slide < imgCount; slide++) {
+            const before = picsurl.length
+
             await page.evaluate(() => {
               const arrow = document.querySelector<HTMLButtonElement>(
                 'button._afxw._al46._al47',
               )
               arrow?.click()
             })
-            await deley(this.deleyCount)
+
+            // Ждём отрисовки нового слайда, а не фиксированные мс
+            await waitForImagesLoaded(page, 'div[role="dialog"]', {
+              timeout: this.imageLoadTimeout,
+            })
             await collectSrc()
+
+            // Слайд не добавился — ещё одна попытка дождаться
+            if (picsurl.length === before) {
+              await waitForNetworkIdleSafe(page, {
+                timeout: this.imageLoadTimeout,
+              })
+              await collectSrc()
+            }
           }
 
           console.log(
@@ -343,29 +410,42 @@ export class InstagramService {
             lastShortCode: item.shortCode,
           })
 
-          // Закрытие модалки
+          // Закрытие модалки: ждём исчезновения DOM
           await page.keyboard.press('Escape')
-          await deley(this.deleyCount)
+          await page
+            .waitForFunction(() => !document.querySelector('div[role="dialog"]'), {
+              timeout: this.modalLoadTimeout,
+              polling: 200,
+            })
+            .catch(() => {})
         }
 
-        console.log(`Обработано всего постов: ${posts.length}`)
+        console.log(
+          `Обработано за раунд: ${processedThisRound}, всего постов: ${posts.length}`,
+        )
 
-        // 3. Раунд не дал ни одного нового поста — лента на исходе
-        if (processedThisRound === 0) {
+        // 3. Прокрутка: ждём факт догрузки ленты, а не дежурную секунду
+        const anchorsBefore = await getGridAnchorCount(page)
+
+        await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+        await this.settleFeed(page)
+
+        const anchorsAfter = await getGridAnchorCount(page)
+
+        // 4. Конец ленты = число якорей перестало расти при молчащей сети.
+        //    Раунд без новых обработанных постов таковым больше не считается.
+        if (anchorsAfter > anchorsBefore) {
+          stableRounds = 0
+        } else {
           stableRounds++
-          if (stableRounds >= 3) {
+          console.log(
+            `Новых постов нет (${anchorsAfter} якорей), попытка ${stableRounds}/${this.maxStableRounds}`,
+          )
+          if (stableRounds >= this.maxStableRounds) {
             console.log('Лента больше не грузится, выходим из цикла')
             break
           }
-        } else {
-          stableRounds = 0
         }
-
-        // 4. Прокрутка вниз для загрузки новых постов
-        await page.evaluate(() =>
-          window.scrollTo(0, document.body.scrollHeight),
-        )
-        await deley(this.deleyCount)
       }
 
       console.log('Итого постов с картинками:', posts.length)
@@ -386,7 +466,7 @@ export class InstagramService {
     } finally {
       // close() был в теле метода — переносим сюда, чтобы браузер не оставлялся
       // висеть при исключении, а running гарантированно сбрасывался
-      await browser?.close().catch(() => { })
+      await browser?.close().catch(() => {})
       this.patchStatus({ running: false, finishedAt: Date.now() })
     }
   }
@@ -402,7 +482,9 @@ export class InstagramService {
       fileNames = await fs.promises.readdir(this.mainDir)
     } catch (e) {
       // Папка uploads ещё не создана — скачанных профилей нет
-      console.warn(`Папка ${this.mainDir} недоступна: ${(e as Error).message}`)
+      console.warn(
+        `Папка ${this.mainDir} недоступна: ${(e as Error).message}`,
+      )
       return []
     }
 

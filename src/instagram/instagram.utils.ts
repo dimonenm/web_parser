@@ -1,7 +1,7 @@
 import { Browser, Page } from 'puppeteer';
 import * as path from 'path';
 import * as fs from 'fs';
-import { IPost } from './instagram.interfaces';
+import { IPost, IWaitOptions } from './instagram.interfaces';
 
 // Скриншот
 export async function makeScreenshot(
@@ -146,4 +146,62 @@ export function formatDuration(ms: number): string {
 
   const minutes = Math.floor(seconds / 60);
   return `${minutes} мин ${seconds % 60} с`;
+}
+
+/**
+ * Ждёт реальной загрузки всех изображений внутри rootSelector:
+ * img.complete && img.naturalWidth > 0.
+ * Пустые src/currentSrc (lazy-заглушки вне вьюпорта) не блокируют ожидание.
+ * true — загрузилось, false — вышли по таймауту.
+ */
+export async function waitForImagesLoaded(
+  page: Page,
+  rootSelector: string,
+  { timeout = 20000, polling = 200, minCount = 1 }: IWaitOptions & { minCount?: number } = {},
+): Promise<boolean> {
+  try {
+    await page.waitForFunction(
+      (sel: string, min: number) => {
+        const ready = Array.from(
+          document.querySelectorAll<HTMLImageElement>(`${sel} img`),
+        ).filter((img) => img.currentSrc || img.src);
+
+        if (ready.length < min) return false;
+        return ready.every((img) => img.complete && img.naturalWidth > 0);
+      },
+      { timeout, polling },
+      rootSelector,
+      minCount,
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Ожидание «тишины в сети» вместо фиксированных мс:
+ * возвращаемся, когда неактивных запросов нет idleTime мс.
+ * Таймаут не считается ошибкой — просто продолжаем работу.
+ */
+export async function waitForNetworkIdleSafe(
+  page: Page,
+  { timeout = 45000, idleTime = 700 }: IWaitOptions & { idleTime?: number } = {},
+): Promise<boolean> {
+  try {
+    await page.waitForNetworkIdle({ idleTime, timeout });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Сколько якорей постов сейчас в сетке профиля (высота подгруженной ленты). */
+export function getGridAnchorCount(page: Page): Promise<number> {
+  return page.evaluate(
+    () =>
+      document.querySelectorAll(
+        'div.xg7h5cd a[href*="/p/"], div.xg7h5cd a[href*="/reel/"]',
+      ).length,
+  );
 }
