@@ -7,13 +7,9 @@ import puppeteer, { Browser, Page } from 'puppeteer';
 import * as path from 'path';
 import * as fs from 'fs';
 import {
-  createNetworkTracker,
   deley,
   formatDuration,
   getGridAnchorCount,
-  isFeedLoading,
-  makeHTMLFile,
-  makeScreenshot,
   saveJsonFile,
   setAuthCookies,
   waitForImagesLoaded,
@@ -21,24 +17,28 @@ import {
 } from './instagram.utils';
 import {
   IDownloadedPosts,
-  IGalleryItem,
   IPost,
   IStatusData,
 } from './instagram.interfaces';
-import { INetworkTracker } from './instagram.utils';
 
 // Селектор якоря поста в сетке профиля
 const GRID_ANCHORS =
   'div.xg7h5cd a[href*="/p/"], div.xg7h5cd a[href*="/reel/"]';
+
+/** Якорь поста, который сейчас виден в экране. */
+interface IGridAnchor {
+  type: 'p' | 'reel';
+  shortCode: string;
+  picUrls: string[]; // превью из сетки — используется для reel
+}
 
 @Injectable()
 export class InstagramService {
   private feedLoadTimeout = 180000;
   private imageLoadTimeout = 60000;
   private modalLoadTimeout = 30000;
-  private scrollWaitTimeout = 180000;
-  private stuckSpinnerTimeout = 60000;
-  private networkQuietMs = 5000;
+  private scrollWaitTimeout = 15000;
+  private scrollStepDelay = 250;
   private maxStableRounds = 5;
   private maxGalleryRuntime = 3 * 60 * 60 * 1000;
 
@@ -108,171 +108,146 @@ export class InstagramService {
   }
 
   /**
-   * Прокручивает страницу на один экран и ждёт загрузки нового контента.
-   * Возвращает true, если количество якорей изменилось.
+   * Медленный шаг прокрутки: экран проходится дробными шажками,
+   * чтобы Instagram успевал отрендерить превью и посты не были проскочены.
    */
-  private async scrollOneViewport(
-    page: Page,
-    net: INetworkTracker,
-  ): Promise<boolean> {
-    const anchorsBefore = getGridAnchorCount(page);
+  private async scrollSlowly(page: Page): Promise<void> {
     const innerHeight = await page.evaluate(() => window.innerHeight);
+    const step = Math.max(120, Math.round(innerHeight / 4));
 
-    await page.mouse.wheel({ deltaY: innerHeight * 0.75 });
-    await deley(600);
-
-    await waitForNetworkIdleSafe(page, {
-      timeout: Math.min(15000, Math.max(2000, this.scrollWaitTimeout - 10000)),
-      idleTime: 1500,
-    });
-    await waitForImagesLoaded(page, 'div.xg7h5cd', {
-      timeout: Math.min(this.imageLoadTimeout, 15000),
-    });
-
-    const anchorsAfter = await getGridAnchorCount(page);
-    return anchorsAfter > (await anchorsBefore);
+    for (let i = 0; i < 4; i++) {
+      await page.mouse.wheel({ deltaY: step });
+      await deley(this.scrollStepDelay);
+    }
   }
 
   /**
-   * Фаза 1 — медленная прокрутка вниз с индексацией якорей.
-   * Возвращает Map<shortCode, IGalleryItem>.
+   * Якоря постов, которые сейчас в вьюпорте и ещё не обработаны.
    */
-  private async indexGrid(
+  private getVisibleAnchors(
     page: Page,
-    net: INetworkTracker,
-    postCount: number,
-  ): Promise<Map<string, IGalleryItem>> {
-    const items = new Map<string, IGalleryItem>();
-    let stableRounds = 0;
-    const maxScrolls = Math.ceil(postCount / 12) + 120;
-    let lastAnchorCount = 0;
+    processed: Set<string>,
+  ): Promise<IGridAnchor[]> {
+    return page.evaluate(
+      (selector: string, done: string[]) => {
+        const doneSet = new Set(done);
+        const viewportHeight = window.innerHeight;
+        const result: IGridAnchor[] = [];
 
-    console.log('--- Фаза 1: индексация сетки ---');
+        const anchors =
+          document.querySelectorAll<HTMLAnchorElement>(selector);
 
-    for (let s = 0; s < maxScrolls; s++) {
-      this.patchStatus({ round: s + 1 });
-
-      if (!page.url().includes('/')) {
-        await this.gotoProfile(page, `https://www.instagram.com/`);
-      }
-
-      // Прокрутка на один экран
-      const grew = await this.scrollOneViewport(page, net);
-      if (grew) {
-        stableRounds = 0;
-      } else {
-        stableRounds++;
-      }
-
-      // Собираем видимые якоря
-      const gridItems = await page.evaluate(() => {
-        const seen = new Set<string>();
-        const result: IGalleryItem[] = [];
-
-        const elems = document.querySelectorAll<HTMLAnchorElement>(
-          'div.xg7h5cd a[href*="/p/"], div.xg7h5cd a[href*="/reel/"]',
-        );
-
-        for (const a of elems) {
+        for (const a of anchors) {
           const href = a.getAttribute('href');
-          if (!href) continue;
-          const match = href.match(/\/(p|reel|reels|tv)\/([^/?#]+)/);
+          const match = href?.match(/\/(p|reel|reels|tv)\/([^/?#]+)/);
           if (!match) continue;
-          const shortCode = match[2];
-          if (seen.has(shortCode)) continue;
-          seen.add(shortCode);
 
-          const previewImgs = Array.from(
+          const shortCode = match[2];
+          if (doneSet.has(shortCode)) continue;
+
+          // Берём только то, что реально в экране (в т.ч. частично)
+          const rect = a.getBoundingClientRect();
+          if (rect.bottom < 0 || rect.top > viewportHeight) continue;
+
+          const picUrls = Array.from(
             a.querySelectorAll<HTMLImageElement>('div._aagu img'),
-          );
-          const picUrls = previewImgs
+          )
             .map((img) => img.currentSrc || img.src)
             .filter((src) => Boolean(src));
 
           result.push({
             type: match[1] === 'p' ? 'p' : 'reel',
             shortCode,
-            index: result.length,
             picUrls,
           });
         }
+
         return result;
-      });
-
-      for (const item of gridItems) {
-        if (!items.has(item.shortCode)) {
-          items.set(item.shortCode, item);
-        }
-      }
-
-      const currentCount = items.size;
-      this.patchStatus({
-        current: currentCount,
-        scanned: currentCount,
-        lastShortCode:
-          currentCount > 0 ? [...items.values()].pop()!.shortCode : null,
-      });
-
-      console.log(
-        `Индексация раунд ${s + 1}: ${currentCount} уникальных якорей (было ${lastAnchorCount})`,
-      );
-
-      // Выход по факту — все посты собраны
-      if (postCount > 0 && currentCount >= postCount) {
-        console.log(
-          `Достигнут postCount: ${currentCount}/${postCount} — индексация завершена`,
-        );
-        break;
-      }
-
-      // Конец ленты: несколько раундов без роста
-      if (stableRounds >= this.maxStableRounds) {
-        console.log(
-          `Лента исчерпана после ${s + 1} раундов (${currentCount} якорей)`,
-        );
-        break;
-      }
-
-      lastAnchorCount = currentCount;
-    }
-
-    console.log(`Индексация завершена: ${items.size} якорей`);
-    return items;
+      },
+      GRID_ANCHORS,
+      [...processed],
+    );
   }
 
   /**
-   * Фаза 2 — открытие модалки и сбор картинок.
+   * Reel — берём превью прямо из сетки, модалку не открываем.
    */
-  private async processPostFromModal(
+  private async collectReelPreview(
+    page: Page,
+    anchor: IGridAnchor,
+  ): Promise<IPost | null> {
+    let picUrls = anchor.picUrls;
+
+    // Превью могло не дорендериться — подтягиваем по якорю
+    if (picUrls.length === 0) {
+      await page.evaluate((code: string) => {
+        document
+          .querySelector<HTMLAnchorElement>(
+            `div.xg7h5cd a[href*="/${code}"]`,
+          )
+          ?.scrollIntoView({ block: 'center' });
+      }, anchor.shortCode);
+
+      await waitForImagesLoaded(
+        page,
+        `div.xg7h5cd a[href*="/${anchor.shortCode}"]`,
+        { timeout: this.imageLoadTimeout },
+      );
+
+      picUrls = await page.evaluate(
+        (code: string) =>
+          Array.from(
+            document.querySelectorAll<HTMLImageElement>(
+              `div.xg7h5cd a[href*="/${code}"] div._aagu img`,
+            ),
+          )
+            .map((img) => img.currentSrc || img.src)
+            .filter((src) => Boolean(src)),
+        anchor.shortCode,
+      );
+    }
+
+    if (picUrls.length === 0) {
+      console.warn(`Reel ${anchor.shortCode}: превью не найдено`);
+      return null;
+    }
+
+    console.log(
+      `  reel ${anchor.shortCode}: превью ${picUrls.length}, скачиваем`,
+    );
+
+    return {
+      type: anchor.type,
+      shortCode: anchor.shortCode,
+      picUrls,
+    };
+  }
+
+  /**
+   * Закрывает модалку и возвращает страницу на прежнюю позицию скролла.
+   */
+  private async closeModal(page: Page, scrollY: number): Promise<void> {
+    await page.keyboard.press('Escape');
+    await page
+      .waitForFunction(() => !document.querySelector('div[role="dialog"]'), {
+        timeout: this.modalLoadTimeout,
+        polling: 200,
+      })
+      .catch(() => {});
+
+    await page.evaluate((y: number) => window.scrollTo(0, y), scrollY);
+    await deley(300);
+  }
+
+  /**
+   * Пост типа «p» — открываем модалку и проходимся по галерее карусели.
+   */
+  private async openPostAndCollectCarousel(
     page: Page,
     shortCode: string,
-    item: IGalleryItem,
   ): Promise<IPost | null> {
     const postStart = Date.now();
 
-    if (item.type !== 'p') {
-      if (item.picUrls.length === 0) {
-        return null;
-      }
-      return {
-        type: item.type,
-        shortCode,
-        picUrls: item.picUrls,
-      };
-    }
-
-    // Скроллим якорь в центр, чтобы Instagram его отрендерил
-    await page.evaluate((code: string) => {
-      const a = document.querySelector<HTMLAnchorElement>(
-        `div.xg7h5cd a[href*="/p/${code}"]`,
-      );
-      if (a) {
-        a.scrollIntoView({ block: 'center', inline: 'center' });
-      }
-    }, shortCode);
-    await deley(400);
-
-    // Клик по якорю
     const clicked = await page.evaluate((code: string) => {
       const a = document.querySelector<HTMLAnchorElement>(
         `div.xg7h5cd a[href*="/p/${code}"]`,
@@ -326,6 +301,7 @@ export class InstagramService {
         );
         return Array.from(singleImgs).map((el) => el.currentSrc || el.src);
       });
+
       for (const src of srcs) {
         if (src && !seenSrc.has(src)) {
           seenSrc.add(src);
@@ -338,11 +314,18 @@ export class InstagramService {
 
     for (let slide = 1; slide < imgCount; slide++) {
       const before = picsurl.length;
-      await page.evaluate(() => {
-        document
-          .querySelector<HTMLButtonElement>('button._afxw._al46._al47')
-          ?.click();
+
+      const nextExists = await page.evaluate(() => {
+        const next = document.querySelector<HTMLButtonElement>(
+          'button._afxw._al46._al47',
+        );
+        if (!next) return false;
+        next.click();
+        return true;
       });
+
+      if (!nextExists) break;
+
       await waitForImagesLoaded(page, 'div[role="dialog"]', {
         timeout: this.imageLoadTimeout,
       });
@@ -361,10 +344,105 @@ export class InstagramService {
     );
 
     return {
-      type: item.type,
+      type: 'p',
       shortCode,
       picUrls: picsurl,
     };
+  }
+
+  /**
+   * Единственный проход по ленте: медленно скроллим и сразу проставляем посты.
+   */
+  private async crawlFeed(page: Page, postCount: number): Promise<IPost[]> {
+    const posts: IPost[] = [];
+    const processed = new Set<string>();
+    const startedAt = Date.now();
+    const maxScrolls = Math.ceil(postCount / 3) + 200;
+    let stableRounds = 0;
+
+    console.log('--- Проход по ленте ---');
+
+    for (let step = 0; step < maxScrolls; step++) {
+      this.patchStatus({ round: step + 1 });
+
+      // Всё, что видно в текущем экране и ещё не обработано
+      const anchors = await this.getVisibleAnchors(page, processed);
+
+      for (const anchor of anchors) {
+        if (processed.has(anchor.shortCode)) continue;
+        processed.add(anchor.shortCode);
+
+        const scrollY = await page.evaluate(() => window.scrollY);
+        let post: IPost | null = null;
+
+        try {
+          post =
+            anchor.type === 'p'
+              ? await this.openPostAndCollectCarousel(page, anchor.shortCode)
+              : await this.collectReelPreview(page, anchor);
+        } catch (e) {
+          console.warn(
+            `Пост ${anchor.shortCode} (${anchor.type}): ${(e as Error).message}`,
+          );
+        } finally {
+          // Модалку закрываем и возвращаем скролл даже при ошибке
+          if (anchor.type === 'p') {
+            await this.closeModal(page, scrollY);
+          }
+        }
+
+        if (post) {
+          posts.push(post);
+          console.log(
+            `Обработан ${post.shortCode} (${post.type}), ${post.picUrls.length} картинок`,
+          );
+        }
+
+        this.patchStatus({
+          current: posts.length,
+          scanned: processed.size,
+          lastShortCode: anchor.shortCode,
+        });
+      }
+
+      if (postCount > 0 && posts.length >= postCount) {
+        console.log(`Достигнут postCount: ${posts.length}/${postCount}`);
+        break;
+      }
+
+      if (Date.now() - startedAt > this.maxGalleryRuntime) {
+        console.warn('Превышен лимит времени обработки галереи');
+        break;
+      }
+
+      // Медленный шаг прокрутки + ожидание нового контента
+      const anchorsBefore = await getGridAnchorCount(page);
+      await this.scrollSlowly(page);
+      await waitForNetworkIdleSafe(page, {
+        timeout: this.scrollWaitTimeout,
+        idleTime: 1500,
+      });
+      await waitForImagesLoaded(page, 'div.xg7h5cd', {
+        timeout: this.scrollWaitTimeout,
+      });
+      const anchorsAfter = await getGridAnchorCount(page);
+
+      stableRounds = anchorsAfter > anchorsBefore ? 0 : stableRounds + 1;
+
+      console.log(
+        `Скролл ${step + 1}: постов ${posts.length}/${postCount}, якорей ${anchorsAfter}`,
+      );
+
+      // Конец ленты: несколько шагов без роста сетки
+      if (stableRounds >= this.maxStableRounds) {
+        console.log(
+          `Лента исчерпана после ${step + 1} шагов (постов ${posts.length})`,
+        );
+        break;
+      }
+    }
+
+    return posts;
   }
 
   async getAllPostsFromGallary(id: string): Promise<string> {
@@ -380,7 +458,6 @@ export class InstagramService {
 
     let browser: Browser | null = null;
     let page: Page | null = null;
-    let net: INetworkTracker | null = null;
 
     try {
       browser = await puppeteer.launch({ headless: true });
@@ -401,7 +478,6 @@ export class InstagramService {
       await page.setDefaultNavigationTimeout(this.feedLoadTimeout);
       await page.setViewport({ width: 1280, height: 800 });
 
-      net = createNetworkTracker(page);
       await this.gotoProfile(page, url);
 
       try {
@@ -426,59 +502,8 @@ export class InstagramService {
       console.log('postCount: ', postCount);
       this.patchStatus({ total: postCount });
 
-      const processedShortCodes = new Set<string>();
-      const posts: IPost[] = [];
+      const posts = await this.crawlFeed(page, postCount);
 
-      // ===== Фаза 1: индексация =====
-      const gridItems = await this.indexGrid(page, net, postCount);
-
-      // ===== Фаза 2: обработка постов =====
-      console.log('--- Фаза 2: обработка постов ---');
-
-      let processedThisRound = 0;
-      for (const [shortCode, item] of gridItems) {
-        if (processedShortCodes.has(shortCode)) continue;
-
-        const postStart = Date.now();
-
-        const post = await this.processPostFromModal(page, shortCode, item);
-
-        if (post) {
-          processedShortCodes.add(post.shortCode);
-          processedThisRound++;
-          posts.push(post);
-          this.patchStatus({
-            current: posts.length,
-            scanned: processedShortCodes.size,
-            lastShortCode: post.shortCode,
-          });
-          console.log(
-            `Обработан ${post.shortCode} (${post.type}), ${post.picUrls.length} картинок`,
-          );
-        } else {
-          // Помечаем как обработанный, чтобы не крутить снова
-          processedShortCodes.add(shortCode);
-        }
-
-        // Закрываем модалку
-        try {
-          await page.keyboard.press('Escape');
-          await page
-            .waitForFunction(
-              () => !document.querySelector('div[role="dialog"]'),
-              { timeout: this.modalLoadTimeout, polling: 200 },
-            )
-            .catch(() => {});
-        } catch {
-          // игнорируем
-        }
-      }
-
-      console.log(
-        `Обработано за раунд: ${processedThisRound}, всего постов: ${posts.length}`,
-      );
-
-      // Проверка полноты
       if (postCount > 0 && posts.length < postCount) {
         console.warn(
           `Собрано ${posts.length} из ${postCount} — лента прокручена не полностью`,
@@ -499,7 +524,6 @@ export class InstagramService {
       this.patchStatus({ error: (e as Error).message });
       throw e;
     } finally {
-      net?.dispose();
       await browser?.close().catch(() => {});
       this.patchStatus({ running: false, finishedAt: Date.now() });
     }

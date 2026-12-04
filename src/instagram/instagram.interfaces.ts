@@ -5,6 +5,12 @@ export interface IGalleryItem {
   index: number; // позиция якоря в сетке, чтобы кликнуть по нему позже
 }
 
+export interface IGridAnchor {
+  type: 'p' | 'reel';
+  shortCode: string;
+  picUrls: string[]; // превью из сетки, нужно для reel
+}
+
 export interface IPost {
   type: string;
   shortCode: string;
